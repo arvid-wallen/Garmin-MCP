@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import { jwtVerify, SignJWT, type JWTPayload } from 'jose';
 
@@ -11,19 +11,28 @@ import type { AuthConfig } from '../config.js';
  * another. Nothing is stored server-side, which is what makes this work on
  * serverless hosts without a database.
  *
- * Trade-offs (single-user server):
- *  - Individual tokens cannot be revoked. Bump TOKEN_VERSION (or rotate
- *    AUTH_SECRET) to revoke everything.
+ * Users: the owner (OWNER_PASSWORD, server-side GARMIN_PERSONAL_API_KEY) and
+ * invited people (INVITE_CODES) who type their own Garmin key at login. An
+ * invited person's key is encrypted (AES-256-GCM, key derived from
+ * AUTH_SECRET) into their code, refresh and access tokens, so the server
+ * never stores it.
+ *
+ * Trade-offs:
+ *  - Individual tokens cannot be revoked, but a person can: remove their
+ *    entry from INVITE_CODES or change their code, and every token they hold
+ *    stops working. Bump TOKEN_VERSION (or rotate AUTH_SECRET) to revoke
+ *    everything, the owner included.
  *  - Authorization-code single use and refresh-token rotation are enforced
  *    per warm instance (in memory), backed by PKCE and short code lifetimes.
  */
 
 export type Purpose = 'client' | 'code' | 'access' | 'refresh';
+type KeyPurpose = Purpose | 'garmin-key' | 'invite';
 
 export const SCOPE = 'garmin:read';
 const CODE_TTL_SECONDS = 120;
 
-export function deriveKey(secret: string, purpose: Purpose): Uint8Array {
+export function deriveKey(secret: string, purpose: KeyPurpose): Uint8Array {
   return new Uint8Array(createHmac('sha256', secret).update(`garmin-mcp:${purpose}:v1`).digest());
 }
 
@@ -50,7 +59,19 @@ class UsedIds {
   }
 }
 
-export interface CodeClaims {
+/** Who a token belongs to. Carried from the authorization code through refresh and access tokens. */
+export interface Identity {
+  /** "owner" or the invite name. */
+  sub: string;
+  /** Encrypted Garmin Personal API key (invited users only). */
+  gk?: string;
+  /** Fingerprint of the invite code used to log in (invited users only). */
+  ic?: string;
+}
+
+export const OWNER = 'owner';
+
+export interface CodeClaims extends Identity {
   cid: string;
   ruri: string;
   cc: string;
@@ -58,13 +79,13 @@ export interface CodeClaims {
   resource: string;
 }
 
-export interface RefreshClaims {
+export interface RefreshClaims extends Identity {
   cid: string;
   scope: string;
   resource: string;
 }
 
-export interface AccessClaims {
+export interface AccessClaims extends Identity {
   cid: string;
   scope: string;
   aud: string;
@@ -73,6 +94,8 @@ export interface AccessClaims {
 
 export class TokenService {
   private readonly keys: Record<Purpose, Uint8Array>;
+  private readonly sealKeyBytes: Uint8Array;
+  private readonly inviteKeyBytes: Uint8Array;
   private readonly usedCodes = new UsedIds();
   private readonly usedRefresh = new UsedIds();
 
@@ -83,6 +106,57 @@ export class TokenService {
       access: deriveKey(config.secret, 'access'),
       refresh: deriveKey(config.secret, 'refresh'),
     };
+    this.sealKeyBytes = deriveKey(config.secret, 'garmin-key');
+    this.inviteKeyBytes = deriveKey(config.secret, 'invite');
+  }
+
+  // ---- Identity -----------------------------------------------------------------
+
+  /** Encrypt a Garmin key for embedding in tokens: base64url(iv | tag | ciphertext). */
+  sealGarminKey(apiKey: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', this.sealKeyBytes, iv);
+    const ct = Buffer.concat([cipher.update(apiKey, 'utf8'), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ct]).toString('base64url');
+  }
+
+  openGarminKey(sealed: string): string {
+    const buf = Buffer.from(sealed, 'base64url');
+    if (buf.length < 29) throw new Error('Malformed sealed key');
+    const decipher = createDecipheriv('aes-256-gcm', this.sealKeyBytes, buf.subarray(0, 12));
+    decipher.setAuthTag(buf.subarray(12, 28));
+    return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString('utf8');
+  }
+
+  inviteFingerprint(code: string): string {
+    return createHmac('sha256', this.inviteKeyBytes).update(code).digest('base64url').slice(0, 22);
+  }
+
+  /** The owner login is still enabled, or the invite still exists with the same code. */
+  private assertIdentity(id: Identity): void {
+    if (id.sub === OWNER) {
+      if (!this.config.ownerPassword || id.gk) throw new Error('Owner login is disabled');
+      return;
+    }
+    const invite = this.config.invites.find((x) => x.name === id.sub);
+    if (!invite || !id.gk || !id.ic || !safeEqual(id.ic, this.inviteFingerprint(invite.code))) {
+      throw new Error('Invite revoked');
+    }
+  }
+
+  private identityFrom(p: JWTPayload): Identity {
+    const id: Identity = { sub: typeof p.sub === 'string' ? p.sub : '' };
+    if (typeof p.gk === 'string') id.gk = p.gk;
+    if (typeof p.ic === 'string') id.ic = p.ic;
+    this.assertIdentity(id);
+    return id;
+  }
+
+  private static identityClaims(id: Identity): JWTPayload {
+    const claims: JWTPayload = { sub: id.sub };
+    if (id.gk) claims.gk = id.gk;
+    if (id.ic) claims.ic = id.ic;
+    return claims;
   }
 
   private sign(issuer: string, purpose: Purpose, claims: JWTPayload, ttlSeconds?: number, audience?: string): Promise<string> {
@@ -122,7 +196,8 @@ export class TokenService {
   // ---- Authorization codes ----------------------------------------------------
 
   issueCode(issuer: string, claims: CodeClaims): Promise<string> {
-    return this.sign(issuer, 'code', { ...claims, jti: randomUUID() }, CODE_TTL_SECONDS);
+    const { sub, gk, ic, ...rest } = claims;
+    return this.sign(issuer, 'code', { ...rest, ...TokenService.identityClaims({ sub, gk, ic }), jti: randomUUID() }, CODE_TTL_SECONDS);
   }
 
   async redeemCode(issuer: string, code: string): Promise<CodeClaims> {
@@ -130,7 +205,7 @@ export class TokenService {
     if (typeof p.jti !== 'string' || typeof p.exp !== 'number' || !this.usedCodes.use(p.jti, p.exp)) {
       throw new Error('Authorization code already used');
     }
-    return { cid: String(p.cid), ruri: String(p.ruri), cc: String(p.cc), scope: String(p.scope), resource: String(p.resource) };
+    return { ...this.identityFrom(p), cid: String(p.cid), ruri: String(p.ruri), cc: String(p.cc), scope: String(p.scope), resource: String(p.resource) };
   }
 
   // ---- Access / refresh tokens -----------------------------------------------
@@ -139,14 +214,14 @@ export class TokenService {
     const accessToken = await this.sign(
       issuer,
       'access',
-      { sub: 'owner', cid: claims.cid, scope: claims.scope },
+      { ...TokenService.identityClaims(claims), cid: claims.cid, scope: claims.scope },
       this.config.accessTokenTtlSeconds,
       claims.resource,
     );
     const refreshToken = await this.sign(
       issuer,
       'refresh',
-      { sub: 'owner', cid: claims.cid, scope: claims.scope, resource: claims.resource, jti: randomUUID() },
+      { ...TokenService.identityClaims(claims), cid: claims.cid, scope: claims.scope, resource: claims.resource, jti: randomUUID() },
       this.config.refreshTokenTtlSeconds,
     );
     return {
@@ -160,14 +235,15 @@ export class TokenService {
 
   async redeemRefreshToken(issuer: string, token: string): Promise<RefreshClaims> {
     const p = await this.verify(issuer, 'refresh', token);
+    const identity = this.identityFrom(p);
     if (typeof p.jti !== 'string' || typeof p.exp !== 'number' || !this.usedRefresh.use(p.jti, p.exp)) {
       throw new Error('Refresh token already used');
     }
-    return { cid: String(p.cid), scope: String(p.scope), resource: String(p.resource) };
+    return { ...identity, cid: String(p.cid), scope: String(p.scope), resource: String(p.resource) };
   }
 
   async verifyAccessToken(issuer: string, token: string, resource: string): Promise<AccessClaims> {
     const p = await this.verify(issuer, 'access', token, resource);
-    return { cid: String(p.cid), scope: String(p.scope), aud: resource, exp: Number(p.exp) };
+    return { ...this.identityFrom(p), cid: String(p.cid), scope: String(p.scope), aud: resource, exp: Number(p.exp) };
   }
 }

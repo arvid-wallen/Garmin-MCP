@@ -4,16 +4,22 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/create-app.js';
-import { fakeGarmin, httpConfig, json } from './helpers.js';
+import type { HttpConfig } from '../src/config.js';
+import { fakeGarmin, httpConfig, json, userOf } from './helpers.js';
 
 const BASE = 'https://mcp.example.com';
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 
-function setup() {
-  const garmin = fakeGarmin([
-    [/userprofile/, () => json({ displayName: 'arvid', timeZone: 'Europe/Stockholm' })],
-    [/stats\/steps\/daily/, (url) => json([{ calendarDate: url.pathname.split('/')[5], totalSteps: 1000 }])],
-  ]);
+const KEYS = { 'test-key': 'arvid', 'tina-garmin-key': 'tina', 'syster-garmin-key': 'syster' };
+
+function setup(config: HttpConfig = httpConfig, garminOpts: { tokenStatus?: number } = {}) {
+  const garmin = fakeGarmin(
+    [
+      [/userprofile/, (_url, call) => json({ displayName: userOf(call), timeZone: 'Europe/Stockholm' })],
+      [/stats\/steps\/daily/, (url) => json([{ calendarDate: url.pathname.split('/')[5], totalSteps: 1000 }])],
+    ],
+    { keys: KEYS, ...garminOpts },
+  );
   const cimdDoc = {
     client_id: 'https://claude.ai/oauth/mcp-oauth-client-metadata',
     client_name: 'Claude',
@@ -24,7 +30,7 @@ function setup() {
     const url = String(input instanceof Request ? input.url : input);
     return url === cimdDoc.client_id ? json(cimdDoc) : new Response('nope', { status: 404 });
   }) as typeof fetch;
-  const app = createApp(httpConfig, { garminFetch: garmin.fetch, cimdFetch });
+  const app = createApp(config, { garminFetch: garmin.fetch, cimdFetch });
   const req = (path: string, init?: RequestInit) => app.fetch(new Request(BASE + path, init));
   return { app, req, garmin, cimdDoc };
 }
@@ -34,7 +40,12 @@ function pkce() {
   return { verifier, challenge: createHash('sha256').update(verifier).digest('base64url') };
 }
 
-async function authorize(req: ReturnType<typeof setup>['req'], clientId: string, password = httpConfig.auth.ownerPassword) {
+async function authorize(
+  req: ReturnType<typeof setup>['req'],
+  clientId: string,
+  password = httpConfig.auth.ownerPassword!,
+  extra: Record<string, string> = {},
+) {
   const { verifier, challenge } = pkce();
   const params = new URLSearchParams({
     response_type: 'code',
@@ -50,6 +61,7 @@ async function authorize(req: ReturnType<typeof setup>['req'], clientId: string,
   const form = new URLSearchParams(params);
   form.set('password', password);
   form.set('decision', 'approve');
+  for (const [k, v] of Object.entries(extra)) form.set(k, v);
   const post = await req('/authorize', {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '203.0.113.9' },
@@ -70,9 +82,9 @@ async function register(req: ReturnType<typeof setup>['req'], redirectUris = [CA
   });
 }
 
-async function fullLogin(s: ReturnType<typeof setup>) {
+async function fullLogin(s: ReturnType<typeof setup>, password?: string, extra?: Record<string, string>) {
   const clientId = ((await (await register(s.req)).json()) as { client_id: string }).client_id;
-  const { post, verifier } = await authorize(s.req, clientId);
+  const { post, verifier } = await authorize(s.req, clientId, password, extra);
   const code = new URL(post.headers.get('location')!).searchParams.get('code')!;
   const tokens = (await (await exchange(s.req, { grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: CALLBACK })).json()) as {
     access_token: string;
@@ -266,5 +278,115 @@ describe('MCP over HTTP', () => {
     });
     expect(list.status).toBe(200);
     expect(await list.text()).toContain('search_activities');
+  });
+});
+
+// ---- Several users -----------------------------------------------------------------
+
+const TINA = { name: 'tina', code: 'tina-invite-code-123' };
+const SYSTER = { name: 'syster', code: 'syster-invite-code-456' };
+const multiConfig: HttpConfig = { ...httpConfig, auth: { ...httpConfig.auth, invites: [TINA, SYSTER] } };
+
+async function profileName(s: ReturnType<typeof setup>, accessToken: string): Promise<string> {
+  const transport = new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
+    fetch: async (url, init) => s.app.fetch(new Request(url, init)),
+    requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+  });
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(transport);
+  const result = await client.callTool({ name: 'get_profile', arguments: {} });
+  await client.close();
+  return (JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as { displayName: string }).displayName;
+}
+
+async function mcpStatus(s: ReturnType<typeof setup>, accessToken: string): Promise<number> {
+  const res = await s.req('/mcp', { method: 'POST', headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' }, body: '{}' });
+  return res.status;
+}
+
+describe('Invited users with their own Garmin key', () => {
+  it('shows the key field and gives each person their own data', async () => {
+    const s = setup(multiConfig);
+    const clientId = ((await (await register(s.req)).json()) as { client_id: string }).client_id;
+    const html = await (await authorize(s.req, clientId)).page.text();
+    expect(html).toContain('Password or invite code');
+    expect(html).toContain('name="garmin_key"');
+
+    const owner = await fullLogin(s);
+    const tina = await fullLogin(s, TINA.code, { garmin_key: 'tina-garmin-key' });
+    const syster = await fullLogin(s, SYSTER.code, { garmin_key: 'syster-garmin-key' });
+    expect(await profileName(s, owner.tokens.access_token)).toBe('arvid');
+    expect(await profileName(s, tina.tokens.access_token)).toBe('tina');
+    expect(await profileName(s, syster.tokens.access_token)).toBe('syster');
+
+    // Refresh keeps the identity.
+    const r = await exchange(s.req, { grant_type: 'refresh_token', refresh_token: tina.tokens.refresh_token, client_id: tina.clientId });
+    expect(await profileName(s, ((await r.json()) as { access_token: string }).access_token)).toBe('tina');
+  });
+
+  it('never puts the raw Garmin key in tokens', async () => {
+    const s = setup(multiConfig);
+    const { tokens } = await fullLogin(s, TINA.code, { garmin_key: 'tina-garmin-key' });
+    for (const t of [tokens.access_token, tokens.refresh_token]) {
+      const payload = Buffer.from(t.split('.')[1]!, 'base64url').toString('utf8');
+      expect(payload).not.toContain('tina-garmin-key');
+      expect(JSON.parse(payload).sub).toBe('tina');
+    }
+  });
+
+  it('rejects a missing or invalid Garmin key without issuing a code', async () => {
+    const s = setup(multiConfig);
+    const clientId = ((await (await register(s.req)).json()) as { client_id: string }).client_id;
+    const missing = await authorize(s.req, clientId, TINA.code);
+    expect(missing.post.status).toBe(400);
+    expect(await missing.post.text()).toContain('Enter your Garmin Personal API key');
+    const wrong = await authorize(s.req, clientId, TINA.code, { garmin_key: 'not-a-real-key' });
+    expect(wrong.post.status).toBe(401);
+    expect(await wrong.post.text()).toContain('Garmin rejected this key');
+    expect(wrong.post.headers.get('location')).toBeNull();
+  });
+
+  it('reports Garmin outages at login as Garmin-side', async () => {
+    const s = setup(multiConfig, { tokenStatus: 500 });
+    const clientId = ((await (await register(s.req)).json()) as { client_id: string }).client_id;
+    const { post } = await authorize(s.req, clientId, TINA.code, { garmin_key: 'tina-garmin-key' });
+    expect(post.status).toBe(502);
+    expect(await post.text()).toContain('HTTP 500');
+    expect(post.headers.get('location')).toBeNull();
+  });
+
+  it('revokes one person by removing or changing their invite', async () => {
+    const s = setup(multiConfig);
+    const tina = await fullLogin(s, TINA.code, { garmin_key: 'tina-garmin-key' });
+    const syster = await fullLogin(s, SYSTER.code, { garmin_key: 'syster-garmin-key' });
+
+    for (const invites of [[SYSTER], [{ ...TINA, code: 'a-brand-new-code-789' }, SYSTER]]) {
+      const after = setup({ ...multiConfig, auth: { ...multiConfig.auth, invites } });
+      expect(await mcpStatus(after, tina.tokens.access_token)).toBe(401);
+      expect(await mcpStatus(after, syster.tokens.access_token)).not.toBe(401);
+      const r = await exchange(after.req, { grant_type: 'refresh_token', refresh_token: tina.tokens.refresh_token, client_id: tina.clientId });
+      expect(((await r.json()) as { error: string }).error).toBe('invalid_grant');
+    }
+  });
+
+  it('runs invite-only without an owner login', async () => {
+    const { ownerApiKey: _k, ...rest } = multiConfig;
+    const s = setup({ ...rest, auth: { ...multiConfig.auth, ownerPassword: undefined } });
+    const clientId = ((await (await register(s.req)).json()) as { client_id: string }).client_id;
+    const { page, post } = await authorize(s.req, clientId, httpConfig.auth.ownerPassword!);
+    const html = await page.text();
+    expect(html).toContain('Invite code');
+    expect(html).not.toContain('server owner');
+    expect(post.status).toBe(401);
+    const tina = await fullLogin(s, TINA.code, { garmin_key: 'tina-garmin-key' });
+    expect(await profileName(s, tina.tokens.access_token)).toBe('tina');
+  });
+
+  it('invalidates owner tokens when the owner login is turned off', async () => {
+    const s = setup(multiConfig);
+    const owner = await fullLogin(s);
+    const { ownerApiKey: _k, ...rest } = multiConfig;
+    const after = setup({ ...rest, auth: { ...multiConfig.auth, ownerPassword: undefined } });
+    expect(await mcpStatus(after, owner.tokens.access_token)).toBe(401);
   });
 });

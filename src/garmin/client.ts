@@ -95,10 +95,13 @@ export class GarminClient {
     const text = await response.text();
     if (!response.ok) {
       // Never echo request headers; the body is Garmin's error message only.
-      const hint =
-        response.status === 401 || response.status === 403
-          ? 'Personal API key rejected (invalid, expired or deleted). Create a new key at https://connect.garmin.com/app/settings/personalApiToken and update GARMIN_PERSONAL_API_KEY.'
-          : text;
+      let hint = text;
+      if (response.status === 401 || response.status === 403) {
+        hint =
+          'Personal API key rejected (invalid, expired or deleted). Create a new key at https://connect.garmin.com/app/settings/personalApiToken, then reconnect the connector with it (the server owner updates GARMIN_PERSONAL_API_KEY instead).';
+      } else if (response.status >= 500) {
+        hint = `Garmin's token service failed${text.trim() ? ` (${text.trim().slice(0, 200)})` : ''}. This is on Garmin's side; try again later.`;
+      }
       throw new GarminApiError(response.status, TOKEN_PATH, hint);
     }
     let value = text.trim();

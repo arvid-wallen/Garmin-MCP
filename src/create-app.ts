@@ -3,10 +3,11 @@ import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 
 import type { HttpConfig } from './config.js';
-import { GarminClient, type FetchLike } from './garmin/client.js';
+import { GarminApiError, type FetchLike, type GarminClient } from './garmin/client.js';
+import { GarminClientPool } from './garmin/pool.js';
 import { ClientError, isRedirectAllowed, redirectMatches, resolveClient, type ResolvedClient } from './oauth/clients.js';
 import { consentPage, errorPage } from './oauth/page.js';
-import { pkceS256, safeEqual, SCOPE, TokenService } from './oauth/tokens.js';
+import { OWNER, pkceS256, safeEqual, SCOPE, TokenService, type Identity } from './oauth/tokens.js';
 import { createGarminServer, SERVER_NAME, SERVER_VERSION } from './tools/index.js';
 
 export const MCP_PATH = '/mcp';
@@ -95,6 +96,8 @@ async function formOrJson(c: Context): Promise<Record<string, string>> {
   return Object.fromEntries(Object.entries(body).map(([k, v]) => [k, typeof v === 'string' ? v : '']));
 }
 
+const MAX_GARMIN_KEY_LENGTH = 1024;
+
 const AUTHORIZE_PARAMS = ['response_type', 'client_id', 'redirect_uri', 'state', 'scope', 'code_challenge', 'code_challenge_method', 'resource'] as const;
 
 // ---- App -------------------------------------------------------------------------
@@ -102,10 +105,26 @@ const AUTHORIZE_PARAMS = ['response_type', 'client_id', 'redirect_uri', 'state',
 export function createApp(config: HttpConfig, deps: AppDeps = {}) {
   const tokens = new TokenService(config.auth);
   const throttle = new LoginThrottle();
-  const garmin = new GarminClient(config.garmin, deps.garminFetch);
+  // One Garmin client per key and instance, so each person's bearer token is reused across requests.
+  const pool = new GarminClientPool(config.garmin, deps.garminFetch);
   const cimdFetch = deps.cimdFetch ?? globalThis.fetch;
-  // One Garmin client per instance, so its bearer token is reused across requests.
-  const mcp = createMcpHandler(() => createGarminServer(garmin));
+  const ownerLogin = Boolean(config.auth.ownerPassword && config.ownerApiKey);
+  const inviteLogin = config.auth.invites.length > 0;
+
+  /** The Garmin client for a verified identity. */
+  function clientFor(identity: Identity): GarminClient {
+    if (identity.sub === OWNER) {
+      if (!config.ownerApiKey) throw new Error('Owner login is disabled');
+      return pool.get(config.ownerApiKey);
+    }
+    return pool.get(tokens.openGarminKey(identity.gk!));
+  }
+
+  const mcp = createMcpHandler((ctx) => {
+    const client = ctx.authInfo?.extra?.garmin as GarminClient | undefined;
+    if (!client) throw new Error('Missing authenticated Garmin client');
+    return createGarminServer(client);
+  });
 
   const app = new Hono();
 
@@ -266,7 +285,7 @@ export function createApp(config: HttpConfig, deps: AppDeps = {}) {
       return redirectWith(c, redirect, { error: problem.error, error_description: problem.description, state: params.state || undefined, iss: base });
     }
     htmlHeaders(c, redirect.origin);
-    return c.html(consentPage({ clientName: client.name ?? 'An MCP client', redirectHost: redirect.host, params }));
+    return c.html(consentPage({ clientName: client.name ?? 'An MCP client', redirectHost: redirect.host, params, ownerLogin, inviteLogin }));
   });
 
   app.post('/authorize', async (c) => {
@@ -283,21 +302,56 @@ export function createApp(config: HttpConfig, deps: AppDeps = {}) {
     if (problem) return redirectWith(c, redirect, { error: problem.error, error_description: problem.description, state, iss: base });
 
     if (form.decision === 'deny') {
-      return redirectWith(c, redirect, { error: 'access_denied', error_description: 'The owner denied access', state, iss: base });
+      return redirectWith(c, redirect, { error: 'access_denied', error_description: 'The user denied access', state, iss: base });
     }
 
     const ip = clientIp(c);
-    const page = (error: string, status: 401 | 429) => {
+    const page = (error: string, status: 400 | 401 | 429 | 502) => {
       htmlHeaders(c, redirect.origin);
-      return c.html(consentPage({ clientName: client.name ?? 'An MCP client', redirectHost: redirect.host, params, error }), status);
+      return c.html(
+        consentPage({ clientName: client.name ?? 'An MCP client', redirectHost: redirect.host, params, ownerLogin, inviteLogin, error }),
+        status,
+      );
     };
     if (throttle.blocked(ip)) return page('Too many failed attempts. Try again in 15 minutes.', 429);
-    if (!safeEqual(form.password ?? '', config.auth.ownerPassword)) {
+
+    const secret = form.password ?? '';
+    let identity: Identity | undefined;
+    if (ownerLogin && safeEqual(secret, config.auth.ownerPassword!)) {
+      identity = { sub: OWNER };
+    } else {
+      // Compare against every code so timing does not reveal how many exist or which matched.
+      let invite: (typeof config.auth.invites)[number] | undefined;
+      for (const candidate of config.auth.invites) if (safeEqual(secret, candidate.code) && !invite) invite = candidate;
+      if (invite) {
+        const garminKey = (form.garmin_key ?? '').trim();
+        if (!garminKey) return page('Enter your Garmin Personal API key.', 400);
+        if (garminKey.length > MAX_GARMIN_KEY_LENGTH || /\s/.test(garminKey)) {
+          throttle.fail(ip);
+          return page('That does not look like a Garmin Personal API key.', 400);
+        }
+        try {
+          // Proves the key works and warms this person's bearer token for the first tool call.
+          await pool.get(garminKey).getToken();
+        } catch (error) {
+          if (error instanceof GarminApiError && (error.status === 401 || error.status === 403)) {
+            throttle.fail(ip);
+            return page('Garmin rejected this key. Check that it is active, or create a new one.', 401);
+          }
+          const why = error instanceof GarminApiError ? `HTTP ${error.status}` : 'no response';
+          return page(`Could not check the key with Garmin (${why}). This is on Garmin's side; try again later.`, 502);
+        }
+        identity = { sub: invite.name, gk: tokens.sealGarminKey(garminKey), ic: tokens.inviteFingerprint(invite.code) };
+      }
+    }
+    if (!identity) {
       throttle.fail(ip);
-      return page('Wrong password.', 401);
+      const what = ownerLogin && inviteLogin ? 'password or invite code' : inviteLogin ? 'invite code' : 'password';
+      return page(`Wrong ${what}.`, 401);
     }
 
     const code = await tokens.issueCode(base, {
+      ...identity,
       cid: client.clientId,
       ruri: params.redirect_uri!,
       cc: params.code_challenge!,
@@ -334,7 +388,8 @@ export function createApp(config: HttpConfig, deps: AppDeps = {}) {
       }
       if (!safeEqual(pkceS256(form.code_verifier), claims.cc)) return oauthError(c, 'invalid_grant', 'PKCE verification failed');
       c.header('Cache-Control', 'no-store');
-      return c.json(await tokens.issueTokens(base, { cid: claims.cid, scope: claims.scope, resource: claims.resource }));
+      const { ruri: _ruri, cc: _cc, ...refreshClaims } = claims;
+      return c.json(await tokens.issueTokens(base, refreshClaims));
     }
 
     if (form.grant_type === 'refresh_token') {
@@ -363,12 +418,14 @@ export function createApp(config: HttpConfig, deps: AppDeps = {}) {
         async verifyAccessToken(token: string): Promise<AuthInfo> {
           try {
             const claims = await tokens.verifyAccessToken(base, token, resource);
+            const garmin = clientFor(claims);
             return {
               token,
               clientId: claims.cid,
               scopes: claims.scope.split(' ').filter(Boolean),
               expiresAt: claims.exp,
               resource: new URL(claims.aud),
+              extra: { user: claims.sub, garmin },
             };
           } catch {
             throw new OAuthError('invalid_token', 'Invalid or expired access token');

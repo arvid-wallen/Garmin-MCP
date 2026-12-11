@@ -7,6 +7,8 @@ It runs in two modes:
 - **Remote (HTTP):** deploy to Vercel (recommended) or Railway and add it as a custom
   connector in claude.ai, Claude Desktop, mobile or Claude Code. It includes its own
   OAuth 2.1 authorization server, so connecting means typing your owner password once.
+  Family members can use the same deployment with their own Garmin key and an invite
+  code (see [Several users](#several-users)).
 - **Local (stdio):** run it on your machine for Claude Desktop or Claude Code, with no
   OAuth.
 
@@ -69,9 +71,10 @@ automatically.
 
    | Variable | Value |
    | --- | --- |
-   | `GARMIN_PERSONAL_API_KEY` | your key |
+   | `GARMIN_PERSONAL_API_KEY` | your key (required with `OWNER_PASSWORD`) |
    | `AUTH_SECRET` | `openssl rand -hex 32` |
    | `OWNER_PASSWORD` | a long password you will type when connecting Claude |
+   | `INVITE_CODES` | optional, `name:code` pairs for other people, see [Several users](#several-users) |
    | `GARMIN_TIMEZONE` | e.g. `Europe/Stockholm` |
    | `PUBLIC_URL` | only with a custom domain, e.g. `https://garmin.example.com` |
 
@@ -98,7 +101,8 @@ domain; `RAILWAY_PUBLIC_DOMAIN` is picked up automatically.
 
 - **claude.ai, Desktop and mobile:** Settings → Connectors → Add custom connector. Use
   the URL `https://<your-domain>/mcp`. Claude registers itself and opens the consent
-  page. Enter `OWNER_PASSWORD` and approve.
+  page. Enter `OWNER_PASSWORD` and approve. Invited people enter their invite code and
+  their own Garmin Personal API key instead.
 - **Claude Code (remote):**
 
   ```bash
@@ -106,6 +110,42 @@ domain; `RAILWAY_PUBLIC_DOMAIN` is picked up automatically.
   ```
 
   Then run `/mcp` in Claude Code to authenticate.
+
+## Several users
+
+One deployment can serve a few people, each seeing only their own Garmin data. Each
+person creates their own Personal API key; the server never holds it.
+
+1. Make a code per person: `openssl rand -base64 18`.
+2. Set `INVITE_CODES` in Vercel, then redeploy:
+
+   ```
+   INVITE_CODES=tina:<code>,syster:<code>
+   ```
+
+   Names are lowercase `a-z`, `0-9`, `-` and `_`. Codes are at least 12 characters.
+3. Send each person the connector URL and their code. They add the connector, then on
+   the consent page enter the code and their key from
+   <https://connect.garmin.com/app/settings/personalApiToken>. The server checks the key
+   with Garmin before it connects.
+
+How it works and what follows from it:
+
+- The key is encrypted (AES-256-GCM, key derived from `AUTH_SECRET`) into that person's
+  OAuth tokens, which Claude stores. Nothing is stored server-side, so there is still no
+  database.
+- **Revoke one person:** remove their entry or change their code and redeploy. Every token
+  they hold stops working. They can also cut access themselves by deleting their key at
+  Garmin.
+- **Rotating `AUTH_SECRET` or bumping `TOKEN_VERSION`** signs everyone out, the owner
+  included.
+- Each person's Garmin bearer token is cached per warm instance, separately per key.
+- `OWNER_PASSWORD` is optional when `INVITE_CODES` is set (invite-only server). Leave out
+  `GARMIN_PERSONAL_API_KEY` too in that case.
+- Garmin describes the Personal API as "intended for individual Garmin users who want
+  programmatic access to their own data. It is not intended for commercial applications
+  serving multiple end users." Keep it to a few people you know, each with their own key,
+  and no commercial use.
 
 ## Local mode (stdio)
 
@@ -136,10 +176,11 @@ claude mcp add garmin -e GARMIN_PERSONAL_API_KEY=your-key -- node /absolute/path
 
 ## Security model
 
-- The server is single-user. It acts as its own OAuth 2.1 authorization server: PKCE
-  S256 is mandatory, Claude can register through dynamic client registration or Client ID
-  Metadata Documents, and clients are public (no client secret). Approving a connection
-  requires `OWNER_PASSWORD`. Failed logins are throttled (10 per IP and 50 in total per
+- The server acts as its own OAuth 2.1 authorization server: PKCE S256 is mandatory,
+  Claude can register through dynamic client registration or Client ID Metadata
+  Documents, and clients are public (no client secret). Approving a connection requires
+  `OWNER_PASSWORD`, or an invite code plus a Garmin key that Garmin accepts. Failed logins
+  and rejected Garmin keys are throttled (10 per IP and 50 in total per
   15 minutes, per instance).
 - Redirect URIs are restricted to Claude's callbacks (`https://claude.ai/api/mcp/auth_callback`,
   `https://claude.com/api/mcp/auth_callback`), loopback addresses (Claude Code) and
@@ -147,11 +188,15 @@ claude mcp add garmin -e GARMIN_PERSONAL_API_KEY=your-key -- node /absolute/path
 - Access tokens last 1 hour and are bound to `<PUBLIC_URL>/mcp`. Refresh tokens last
   30 days and rotate on every use.
 - Everything is stateless, signed with keys derived from `AUTH_SECRET`. Individual tokens
-  cannot be revoked. To revoke everything, bump `TOKEN_VERSION` or rotate `AUTH_SECRET`;
+  cannot be revoked, but each invited person can (remove or change their invite). To
+  revoke everything, bump `TOKEN_VERSION` or rotate `AUTH_SECRET`;
   connected clients then have to sign in again. Single use of authorization codes and
   refresh tokens is enforced per warm instance.
-- The Garmin API key never leaves the server and is never included in error messages.
-- Garmin's terms limit the Personal API to personal use, so do not share the deployment.
+- The owner's Garmin key never leaves the server. Invited people's keys exist only
+  encrypted inside their tokens and in memory while serving their requests. No key is
+  ever included in error messages or tokens in readable form.
+- Garmin intends the Personal API for personal use. Do not share the deployment beyond a
+  few people who each use their own key.
 
 ## Development
 
